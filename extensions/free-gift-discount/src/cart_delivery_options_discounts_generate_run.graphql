@@ -17,6 +17,11 @@ query DeliveryInput {
       id
     }
   }
+  shop {
+    localTime {
+      date
+    }
+  }
   discount {
     discountClasses
     metafield(namespace: "$app:free-gift-discount", key: "function-configuration") {

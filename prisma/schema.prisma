@@ -49,7 +49,9 @@ model SlidecartSettings {
   buttonFillColor     String          @default("#000000")
   buttonTextColor     String          @default("#FFFFFF")
   panelBackground     String          @default("#f3f3f3")
+  timezone            String          @default("UTC")
   tiers               SlidecartTier[]
+  schedules           SlidecartSchedule[]
   createdAt           DateTime        @default(now())
   updatedAt           DateTime        @updatedAt
 }
@@ -72,4 +74,26 @@ model SlidecartTier {
   updatedAt             DateTime          @updatedAt
 
   @@unique([settingsId, tierIndex])
+}
+
+// A dated override of the drawer text and tier set. Dates are YYYY-MM-DD in
+// the shop's timezone; both ends are inclusive.
+model SlidecartSchedule {
+  id              Int               @id @default(autoincrement())
+  settingsId      Int
+  settings        SlidecartSettings @relation(fields: [settingsId], references: [id], onDelete: Cascade)
+  name            String
+  enabled         Boolean           @default(true)
+  startDate       String
+  endDate         String
+  cartTitle       String
+  customText      String
+  progressIntro   String
+  giftChooserText String
+  discountCtaNote String
+  tiers           Json
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+
+  @@index([settingsId])
 }

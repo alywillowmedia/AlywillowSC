@@ -33,14 +33,15 @@ export function cartLinesDiscountsGenerateRun(
         candidates: [
           {
             message: 'Free gift',
-            targets: giftLines.map((line) => ({
+            targets: giftLines.slice(0, 1).map((line) => ({
               cartLine: {
                 id: line.id,
+                quantity: 1,
               },
             })),
             value: {
               percentage: {
-                value: 100,
+                value: "100",
               },
             },
           },

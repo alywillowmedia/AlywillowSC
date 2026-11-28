@@ -165,3 +165,99 @@
     padding-bottom: 0;
   }
 }
+
+.scheduleHint {
+  margin: 0;
+  color: #616161;
+  font-size: 13px;
+}
+
+.scheduleEmpty {
+  border: 1px dashed #c7c7c7;
+  border-radius: 12px;
+  padding: 16px;
+  color: #616161;
+  font-size: 13px;
+}
+
+.scheduleCard {
+  border: 1px solid #d8d8d8;
+  border-radius: 12px;
+  background: #fff;
+}
+
+.scheduleHead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+}
+
+.scheduleToggle {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: none;
+  padding: 4px 0;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  color: #303030;
+}
+
+.scheduleChevron {
+  display: inline-block;
+  transition: transform 120ms ease;
+}
+
+.scheduleChevron[data-open='true'] {
+  transform: rotate(90deg);
+}
+
+.scheduleName {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.scheduleDates {
+  color: #616161;
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.scheduleBody {
+  display: grid;
+  gap: 12px;
+  padding: 4px 14px 14px;
+  border-top: 1px solid #ebebeb;
+}
+
+.scheduleMeta {
+  display: grid;
+  grid-template-columns: 1fr 180px 180px;
+  gap: 12px;
+  padding-top: 10px;
+}
+
+.scheduleSubhead {
+  margin: 8px 0 0;
+  font-size: 14px;
+}
+
+.scheduleActions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+@media (max-width: 720px) {
+  .scheduleMeta {
+    grid-template-columns: 1fr;
+  }
+}

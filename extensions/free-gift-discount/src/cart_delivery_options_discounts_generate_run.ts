@@ -19,9 +19,33 @@ function toCents(amount: unknown) {
   return Math.round(parsed * 100);
 }
 
-function getShippingTiers(input: DeliveryInput): ShippingTierConfig[] {
-  const rawConfig = (input as any)?.discount?.metafield?.jsonValue;
-  const tiers = Array.isArray(rawConfig?.tiers) ? rawConfig.tiers : [];
+type ScheduleConfig = {
+  enabled?: boolean;
+  startDate?: string;
+  endDate?: string;
+  tiers?: unknown;
+};
+
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+// Mirrors pickActiveSchedule in app/slidecart-schedule.ts: dates are inclusive
+// in the shop timezone; among overlapping schedules the latest start wins,
+// ties go to the later entry.
+export function pickActiveSchedule(schedules: ScheduleConfig[], today: string) {
+  let active: ScheduleConfig | null = null;
+  if (!DATE_RE.test(today)) return null;
+  for (const schedule of schedules) {
+    const start = String(schedule?.startDate || '');
+    const end = String(schedule?.endDate || '');
+    if (!schedule?.enabled || !DATE_RE.test(start) || !DATE_RE.test(end)) continue;
+    if (end < start || today < start || today > end) continue;
+    if (!active || start >= String(active.startDate)) active = schedule;
+  }
+  return active;
+}
+
+function normalizeTiers(rawTiers: unknown): ShippingTierConfig[] {
+  const tiers = Array.isArray(rawTiers) ? rawTiers : [];
 
   return tiers
     .map((tier: any) => ({
@@ -35,6 +59,15 @@ function getShippingTiers(input: DeliveryInput): ShippingTierConfig[] {
     .sort((a: ShippingTierConfig, b: ShippingTierConfig) => {
       return Number(a.requiredSubtotalCents || 0) - Number(b.requiredSubtotalCents || 0);
     });
+}
+
+function getShippingTiers(input: DeliveryInput): ShippingTierConfig[] {
+  const rawConfig = (input as any)?.discount?.metafield?.jsonValue;
+  const schedules = Array.isArray(rawConfig?.schedules) ? rawConfig.schedules : [];
+  const today = String((input as any)?.shop?.localTime?.date || '');
+  const active = pickActiveSchedule(schedules, today);
+
+  return normalizeTiers(active ? active.tiers : rawConfig?.tiers);
 }
 
 function getUnlockedShippingTier(input: DeliveryInput) {
@@ -90,7 +123,7 @@ export function cartDeliveryOptionsDiscountsGenerateRun(
               ],
               value: {
                 percentage: {
-                  value: 100,
+                  value: "100",
                 },
               },
             },

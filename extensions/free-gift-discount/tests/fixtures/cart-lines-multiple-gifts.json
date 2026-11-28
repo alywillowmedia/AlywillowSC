@@ -1,0 +1,50 @@
+{
+  "payload": {
+    "export": "cart-lines-discounts-generate-run",
+    "target": "cart.lines.discounts.generate.run",
+    "input": {
+      "cart": {
+        "lines": [
+          {
+            "id": "gid://shopify/CartLine/gift-a",
+            "freeGift": { "value": "1" },
+            "cost": { "subtotalAmount": { "amount": "12.0" } }
+          },
+          {
+            "id": "gid://shopify/CartLine/gift-b",
+            "freeGift": { "value": "1" },
+            "cost": { "subtotalAmount": { "amount": "18.0" } }
+          }
+        ]
+      },
+      "discount": {
+        "discountClasses": ["PRODUCT"]
+      }
+    },
+    "output": {
+      "operations": [
+        {
+          "productDiscountsAdd": {
+            "candidates": [
+              {
+                "message": "Free gift",
+                "targets": [
+                  {
+                    "cartLine": {
+                      "id": "gid://shopify/CartLine/gift-a",
+                      "quantity": 1
+                    }
+                  }
+                ],
+                "value": {
+                  "percentage": { "value": 100.0 }
+                }
+              }
+            ],
+            "selectionStrategy": "FIRST"
+          }
+        }
+      ]
+    }
+  }
+}

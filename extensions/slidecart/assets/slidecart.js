@@ -18,8 +18,14 @@
   let lastUnlockedTierId = null;
   let lastFocusedBeforeOpen = null;
   let linesCollapsed = true;
+  let orderNoteSaveTimer = null;
   let suppressThemeCartUntil = 0;
   let suppressThemeCartTimer = null;
+  let externalCartSyncTimer = null;
+  let externalCartSyncShouldOpen = false;
+  let swipeSettleTimer = null;
+  let rewardsReady = false;
+  let giftSelectionPending = false;
   const THEME_CART_SELECTORS = [
     'cart-drawer',
     '.cart-drawer',
@@ -86,22 +92,36 @@
     const directUrl = shopParam
       ? `${String(appOrigin || 'https://alywillowsc.vercel.app').replace(/\/$/, '')}/public/slidecart-config?shop=${shopParam}`
       : '';
-    const paths = [...new Set([...basePaths.flatMap((path) => {
+    const paths = [...new Set(basePaths.flatMap((path) => {
       if (!path) return [];
       const withShop = shopParam
         ? `${path}${path.includes('?') ? '&' : '?'}shop=${shopParam}`
         : path;
       return [path, withShop];
-    }), directUrl])];
+    }))];
 
-    for (const path of paths) {
+    const fetchConfig = async (path) => {
+      const res = await fetch(path, { credentials: path.startsWith('http') ? 'omit' : 'same-origin' });
+      if (!res.ok) throw new Error(`Config request failed: ${res.status}`);
+      const raw = await res.text();
+      if (!raw) throw new Error('Config response was empty');
+      const json = JSON.parse(raw);
+      if (!json || typeof json !== 'object') throw new Error('Config response was invalid');
+      return json;
+    };
+
+    const primaryPaths = [...new Set([proxyPath, directUrl].filter(Boolean))];
+    if (primaryPaths.length) {
       try {
-        const res = await fetch(path, { credentials: 'same-origin' });
-        if (!res.ok) continue;
-        const raw = await res.text();
-        if (!raw) continue;
-        const json = JSON.parse(raw);
-        if (json && typeof json === 'object') return json;
+        return await Promise.any(primaryPaths.map(fetchConfig));
+      } catch {
+        // Try legacy proxy paths below.
+      }
+    }
+
+    for (const path of paths.filter((candidate) => !primaryPaths.includes(candidate))) {
+      try {
+        return await fetchConfig(path);
       } catch {
         // Keep trying fallback proxy paths.
       }
@@ -183,6 +203,24 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ attributes })
+      });
+      const text = await res.text();
+      let json = null;
+      try {
+        json = text ? JSON.parse(text) : null;
+      } catch {
+        json = { raw: text };
+      }
+      return { ok: res.ok, status: res.status, data: json };
+    });
+  }
+
+  async function cartUpdateNote(note) {
+    return withInternalCartMutation(async () => {
+      const res = await fetch('/cart/update.js', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ note: note == null ? '' : String(note) })
       });
       const text = await res.text();
       let json = null;
@@ -496,7 +534,7 @@
       const span = Math.max(1, end - start);
       const filledPct = Math.max(0, Math.min(100, ((safeSubtotal - start) / span) * 100));
 
-      segFill.style.background = debug ? '#00c853' : 'linear-gradient(90deg, #111 0%, #232323 100%)';
+      segFill.style.background = debug ? '#00c853' : '#173f2b';
       requestAnimationFrame(() => {
         segFill.style.width = `${filledPct}%`;
       });
@@ -525,6 +563,27 @@
     return normalized;
   }
 
+  // Line item properties a customer should see: skips private keys (leading
+  // underscore, e.g. `_bundle`) and empty values, like the theme's own cart.
+  function visibleLineProperties(item) {
+    const properties = item?.properties;
+    if (!properties || typeof properties !== 'object') return [];
+    return Object.entries(properties)
+      .map(([key, value]) => [String(key).trim(), value == null ? '' : String(value).trim()])
+      .filter(([key, value]) => key && !key.startsWith('_') && value);
+  }
+
+  function isBundleLine(item) {
+    const marker = item?.properties?._bundle;
+    return marker != null && marker !== '';
+  }
+
+  // Only same-site paths are linked; anything else renders as plain text.
+  function safeLineUrl(url) {
+    const value = String(url || '');
+    return /^\/(?!\/)/.test(value) ? value : '';
+  }
+
   function splitGiftLabel(label) {
     const raw = String(label || '');
     const idx = raw.lastIndexOf(' - ');
@@ -539,6 +598,130 @@
   function giftFallbackLabel(label) {
     const normalized = String(label || '').trim();
     return (normalized.charAt(0) || '?').toUpperCase();
+  }
+
+  function shouldCloseFromSwipe(distanceX, distanceY, elapsedMs, drawerWidth) {
+    const horizontalDistance = Math.max(0, Number(distanceX) || 0);
+    const verticalDistance = Math.abs(Number(distanceY) || 0);
+    const elapsed = Math.max(1, Number(elapsedMs) || 1);
+    const width = Math.max(1, Number(drawerWidth) || 1);
+    const distanceThreshold = Math.min(120, Math.max(72, width * 0.24));
+    const isHorizontalIntent = horizontalDistance > verticalDistance * 1.15;
+    const isFastFlick = horizontalDistance >= 42 && horizontalDistance / elapsed >= 0.55;
+
+    return isHorizontalIntent && (horizontalDistance >= distanceThreshold || isFastFlick);
+  }
+
+  function bindSwipeToClose(drawer, overlay) {
+    if (!(drawer instanceof HTMLElement) || !(overlay instanceof HTMLElement)) return;
+
+    let gesture = null;
+    const ignoredTargetSelector = 'button, a, input, textarea, select, summary, .awc-gift-row, .awc-qty';
+    const isMobileViewport = () => {
+      if (typeof window.matchMedia === 'function') {
+        return window.matchMedia('(max-width: 640px)').matches;
+      }
+      return Number(window.innerWidth || 0) <= 640;
+    };
+    const clearSwipeStyles = () => {
+      drawer.classList.remove('is-swiping');
+      drawer.style.removeProperty('--awc-swipe-x');
+      drawer.style.removeProperty('transition');
+      drawer.style.removeProperty('transform');
+      overlay.style.removeProperty('transition');
+      overlay.style.removeProperty('opacity');
+    };
+    const settleSwipe = (shouldClose) => {
+      drawer.classList.remove('is-swiping');
+      drawer.style.transition = 'transform 160ms ease-out';
+      drawer.style.transform = shouldClose ? 'translateX(100%)' : 'translateX(0)';
+      overlay.style.transition = 'opacity 160ms ease-out';
+      overlay.style.opacity = shouldClose ? '0' : '1';
+      if (shouldClose) closeDrawer();
+      if (swipeSettleTimer) clearTimeout(swipeSettleTimer);
+      swipeSettleTimer = setTimeout(() => {
+        clearSwipeStyles();
+        swipeSettleTimer = null;
+      }, 180);
+    };
+
+    const findTouch = (touches, identifier) => {
+      for (let index = 0; index < touches.length; index += 1) {
+        if (touches[index].identifier === identifier) return touches[index];
+      }
+      return null;
+    };
+
+    drawer.addEventListener('touchstart', (event) => {
+      if (!isMobileViewport() || event.touches.length !== 1) return;
+      if (event.target instanceof Element && event.target.closest(ignoredTargetSelector)) return;
+      const touch = event.touches[0];
+      gesture = {
+        touchId: touch.identifier,
+        startX: touch.clientX,
+        startY: touch.clientY,
+        startedAt: performance.now(),
+        axis: '',
+        distanceX: 0,
+        distanceY: 0,
+      };
+    }, { passive: true });
+
+    drawer.addEventListener('touchmove', (event) => {
+      if (!gesture) return;
+      const touch = findTouch(event.touches, gesture.touchId);
+      if (!touch) return;
+      const distanceX = touch.clientX - gesture.startX;
+      const distanceY = touch.clientY - gesture.startY;
+      gesture.distanceX = distanceX;
+      gesture.distanceY = distanceY;
+
+      if (!gesture.axis) {
+        const horizontalDistance = Math.abs(distanceX);
+        const verticalDistance = Math.abs(distanceY);
+        if (Math.max(horizontalDistance, verticalDistance) < 6) return;
+        if (verticalDistance > horizontalDistance * 1.1) {
+          gesture = null;
+          return;
+        }
+        if (horizontalDistance <= verticalDistance * 1.1) return;
+        if (distanceX <= 0) {
+          gesture = null;
+          return;
+        }
+        gesture.axis = 'x';
+        drawer.classList.add('is-swiping');
+      }
+
+      event.preventDefault();
+      const drawerWidth = drawer.getBoundingClientRect().width || window.innerWidth || 1;
+      const translatedDistance = Math.min(Math.max(0, distanceX), drawerWidth);
+      drawer.style.setProperty('--awc-swipe-x', `${translatedDistance}px`);
+      overlay.style.opacity = String(Math.max(0, 1 - translatedDistance / drawerWidth));
+    }, { passive: false });
+
+    const finishGesture = () => {
+      if (!gesture) return;
+      const completedGesture = gesture;
+      gesture = null;
+      if (completedGesture.axis !== 'x') return;
+      const drawerWidth = drawer.getBoundingClientRect().width || window.innerWidth || 1;
+      const shouldClose = shouldCloseFromSwipe(
+        completedGesture.distanceX,
+        completedGesture.distanceY,
+        performance.now() - completedGesture.startedAt,
+        drawerWidth,
+      );
+      settleSwipe(shouldClose);
+    };
+
+    drawer.addEventListener('touchend', finishGesture, { passive: true });
+    drawer.addEventListener('touchcancel', () => {
+      if (!gesture) return;
+      const wasHorizontal = gesture.axis === 'x';
+      gesture = null;
+      if (wasHorizontal) settleSwipe(false);
+    }, { passive: true });
   }
 
   function buildShell() {
@@ -557,24 +740,28 @@
     drawer.innerHTML = `
       <div class="awc-head" id="awc-head">
         <h2 id="awc-cart-title">Your Cart</h2>
-        <button class="awc-close" aria-label="Close">×</button>
-      </div>
-      <div class="awc-progress">
-        <div id="awc-progress-text" role="status" aria-live="polite"></div>
-        <div class="awc-progress-track"><div id="awc-progress-fill" class="awc-progress-fill"></div></div>
-        <div id="awc-tier-row" class="awc-tier-row"></div>
-        <div id="awc-progress-debug" style="display:none;font-size:12px;margin-top:6px;color:#444;"></div>
+        <button class="awc-close" aria-label="Close cart" title="Close cart">×</button>
       </div>
       <div id="awc-lines" class="awc-lines"></div>
       <div class="awc-foot">
         <div id="awc-sticky-hint" class="awc-sticky-hint" role="status" aria-live="polite"></div>
+        <div class="awc-progress">
+          <div id="awc-progress-text" role="status" aria-live="polite"></div>
+          <div class="awc-progress-track"><div id="awc-progress-fill" class="awc-progress-fill"></div></div>
+          <div id="awc-tier-row" class="awc-tier-row"></div>
+          <div id="awc-progress-debug" style="display:none;font-size:12px;margin-top:6px;color:#444;"></div>
+        </div>
         <div id="awc-subtotal"></div>
+        <div id="awc-note-details" class="awc-note">
+          <label for="awc-order-note" class="awc-note-summary">Order note <span class="awc-note-optional">(optional)</span></label>
+          <textarea id="awc-order-note" class="awc-note-input" rows="2" maxlength="1000" placeholder="Gift message, special instructions, delivery notes…"></textarea>
+        </div>
+        <button id="awc-checkout" class="awc-checkout">Checkout</button>
         <div class="awc-confidence" aria-label="Checkout confidence">
           <span>Secure checkout</span>
           <span>Easy returns</span>
           <span>Fast shipping</span>
         </div>
-        <button id="awc-checkout" class="awc-checkout">Checkout</button>
         <div id="awc-discount-note" class="awc-discount-note"></div>
       </div>
       <pre id="awc-op-debug" style="display:none;white-space:pre-wrap;margin:8px 12px;padding:8px;background:#fff;border:1px solid #ddd;border-radius:8px;font-size:11px;max-height:140px;overflow:auto;"></pre>
@@ -584,6 +771,7 @@
     drawer.querySelector('#awc-checkout')?.addEventListener('click', () => {
       window.location.href = '/checkout';
     });
+    bindSwipeToClose(drawer, overlay);
 
     document.body.appendChild(overlay);
     document.body.appendChild(drawer);
@@ -593,6 +781,16 @@
     const drawer = document.getElementById('awc-slidecart');
     const overlay = document.getElementById('awc-slidecart-overlay');
     if (!drawer || !overlay) return;
+    if (swipeSettleTimer) {
+      clearTimeout(swipeSettleTimer);
+      swipeSettleTimer = null;
+    }
+    drawer.classList.remove('is-swiping');
+    drawer.style.removeProperty('--awc-swipe-x');
+    drawer.style.removeProperty('transition');
+    drawer.style.removeProperty('transform');
+    overlay.style.removeProperty('transition');
+    overlay.style.removeProperty('opacity');
     lastFocusedBeforeOpen = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     closeThemeCartUIs();
     drawer.classList.add('open');
@@ -676,7 +874,7 @@
   function nodeListHasCartTrigger(nodes) {
     return nodes.some((node) => {
       if (!(node instanceof Element)) return false;
-      if (node.matches?.('#cart-icon-bubble, .header__icon--cart, [data-cart-icon], .site-header__cart, [data-cart-toggle], [data-drawer-toggle=\"cart\"], [aria-controls*=\"cart\" i]')) {
+      if (node.matches?.('#cart-icon-bubble, .header__icon--cart, [data-cart-icon], .site-header__cart, [data-cart-toggle], [data-drawer-toggle="cart"], [aria-controls*="cart" i]')) {
         return true;
       }
       if (node instanceof HTMLAnchorElement && typeof node.href === 'string' && /\/cart(\?|#|$)/.test(node.href)) {
@@ -706,8 +904,8 @@
       if (isCartIntentEvent(event)) {
         haltEvent(event);
         suppressThemeCartFor();
-        await reload();
         openDrawer();
+        await reload();
       }
     }, true);
 
@@ -716,8 +914,8 @@
       if (!isCartIntentEvent(event)) return;
       haltEvent(event);
       suppressThemeCartFor();
-      await reload();
       openDrawer();
+      await reload();
     }, true);
 
     document.addEventListener('submit', async (event) => {
@@ -725,13 +923,7 @@
       if (!(form instanceof HTMLFormElement)) return;
       if (!form.action.includes('/cart/add')) return;
       suppressThemeCartFor();
-
-      // Do not manually add-to-cart here; themes/apps may already do AJAX add.
-      // We only sync UI after the theme finishes cart mutation.
-      setTimeout(async () => {
-        await reload();
-        openDrawer();
-      }, 450);
+      openDrawer();
     }, true);
   }
 
@@ -744,17 +936,30 @@
     cartIcon.addEventListener('click', async (event) => {
       haltEvent(event);
       suppressThemeCartFor();
-      await reload();
       openDrawer();
+      await reload();
     }, true);
 
     cartIcon.addEventListener('keydown', async (event) => {
       if (event.key !== 'Enter' && event.key !== ' ') return;
       haltEvent(event);
       suppressThemeCartFor();
-      await reload();
       openDrawer();
+      await reload();
     }, true);
+  }
+
+  function scheduleExternalCartSync(reload, shouldOpen = false) {
+    externalCartSyncShouldOpen = externalCartSyncShouldOpen || shouldOpen;
+    if (externalCartSyncTimer) return;
+
+    externalCartSyncTimer = setTimeout(async () => {
+      const openAfterSync = externalCartSyncShouldOpen;
+      externalCartSyncTimer = null;
+      externalCartSyncShouldOpen = false;
+      await reload();
+      if (openAfterSync) openDrawer();
+    }, 120);
   }
 
   function patchNetworkCartListeners(reload) {
@@ -768,13 +973,14 @@
         : (input && typeof input.url === 'string' ? input.url : '');
       const isCartMutation = typeof url === 'string' && /\/cart\/(add|change|update|clear)(\.js)?(\?|$)/.test(url);
       const shouldSync = isCartMutation && internalCartMutationDepth === 0;
-      if (shouldSync && /\/cart\/add(\.js)?(\?|$)/.test(url)) suppressThemeCartFor();
+      const isCartAdd = /\/cart\/add(\.js)?(\?|$)/.test(url);
+      if (shouldSync && isCartAdd) {
+        suppressThemeCartFor();
+        openDrawer();
+      }
       const response = await nativeFetch(...args);
       if (shouldSync) {
-        setTimeout(async () => {
-          await reload();
-          if (/\/cart\/add(\.js)?(\?|$)/.test(url)) openDrawer();
-        }, 120);
+        scheduleExternalCartSync(reload, isCartAdd);
       }
       return response;
     };
@@ -791,12 +997,13 @@
     };
     XMLHttpRequest.prototype.send = function(...sendArgs) {
       if (this.__awcCartMutationUrl) {
-        if (/\/cart\/add(\.js)?(\?|$)/.test(this.__awcCartMutationUrl)) suppressThemeCartFor();
+        const isCartAdd = /\/cart\/add(\.js)?(\?|$)/.test(this.__awcCartMutationUrl);
+        if (isCartAdd) {
+          suppressThemeCartFor();
+          openDrawer();
+        }
         this.addEventListener('loadend', () => {
-          setTimeout(async () => {
-            await reload();
-            if (/\/cart\/add(\.js)?(\?|$)/.test(this.__awcCartMutationUrl)) openDrawer();
-          }, 120);
+          scheduleExternalCartSync(reload, isCartAdd);
         }, { once: true });
       }
       return nativeSend.apply(this, sendArgs);
@@ -814,78 +1021,85 @@
 
   async function enforceOneGift(cart) {
     const gifts = cart.items.filter(isGift);
-    if (gifts.length <= 1) return false;
+    const selectedVariantId = getGiftRewardVariantId(getCartAttribute(cart, REWARD_CHOICE_ATTR));
+    const selectedGift = selectedVariantId
+      ? gifts.find((gift) => Number(gift.variant_id) === selectedVariantId)
+      : null;
+    const giftToKeep = selectedGift || gifts[0] || null;
     let didChange = false;
-    for (let i = 1; i < gifts.length; i += 1) {
-      await cartChangeById(gifts[i].key, 0);
-      didChange = true;
+
+    for (const gift of gifts) {
+      const allowedQuantity = gift === giftToKeep ? 1 : 0;
+      if (Number(gift.quantity) !== allowedQuantity) {
+        await cartChangeById(gift.key, allowedQuantity);
+        didChange = true;
+      }
     }
     return didChange;
   }
 
   function buildGiftButtons(settings, subtotal, selectedGift, selectedShippingTierId) {
-    const eligibleGifts = settings.tiers.filter((tier) => {
-      return !isFreeShippingTier(tier)
-        && subtotal >= tier.requiredSubtotalCents
-        && Number(tier?.gift?.variantId) > 0;
+    const rewardTiers = settings.tiers.filter((tier) => {
+      return isFreeShippingTier(tier) || Number(tier?.gift?.variantId) > 0;
     });
-    const eligibleShipping = settings.tiers.filter((tier) => {
-      return isFreeShippingTier(tier) && subtotal >= tier.requiredSubtotalCents;
-    });
-    if (!eligibleGifts.length && !eligibleShipping.length) return '';
-    const orderedGifts = eligibleGifts.sort((a, b) => {
-      if (Number(a.gift.variantId) === selectedGift) return -1;
-      if (Number(b.gift.variantId) === selectedGift) return 1;
-      return 0;
-    });
-    const orderedShipping = eligibleShipping.sort((a, b) => {
-      if (a.id === selectedShippingTierId) return -1;
-      if (b.id === selectedShippingTierId) return 1;
-      return Number(b.requiredSubtotalCents || 0) - Number(a.requiredSubtotalCents || 0);
-    });
+    const hasUnlockedReward = rewardTiers.some((tier) => subtotal >= tier.requiredSubtotalCents);
+    if (!rewardTiers.length || !hasUnlockedReward) return '';
 
     return `
       <div class="awc-gifts">
-        <strong>${escapeHtml(settings.giftChooserText || 'Choose reward:')}</strong>
+        <div class="awc-gift-heading">
+          <div>
+            <strong>Choose your free gift</strong>
+            <span>You’ve unlocked one complimentary reward.</span>
+          </div>
+          <span>One gift per order.</span>
+        </div>
         ${lastGiftError ? `<div class="awc-gift-error">${escapeHtml(lastGiftError)}</div>` : ''}
         <div class="awc-gift-row-wrapper">
           <button type="button" class="awc-gift-scroll-btn awc-gift-scroll-left" aria-label="Scroll left">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"></polyline></svg>
           </button>
           <div class="awc-gift-row">
-          ${orderedShipping.map((tier) => `
+          ${rewardTiers.map((tier) => {
+            const locked = subtotal < tier.requiredSubtotalCents;
+            const shipping = isFreeShippingTier(tier);
+            const selected = shipping
+              ? selectedShippingTierId === tier.id
+              : selectedGift === Number(tier.gift.variantId);
+            const soldOut = !shipping && soldOutGiftVariantIds.has(Number(tier.gift.variantId));
+            const parts = splitGiftLabel(shipping ? tier.rewardLabel : tier.gift.title);
+            const disabled = giftSelectionPending || locked || soldOut || Date.now() < giftRateLimitUntil;
+            const stateText = selected
+              ? 'Selected'
+              : locked
+              ? `Unlock at ${money(tier.requiredSubtotalCents, settings.currency)}`
+              : soldOut
+              ? 'Sold out'
+              : 'Choose gift';
+            return `
             <button
-              class="awc-gift-btn awc-shipping-btn ${selectedShippingTierId === tier.id ? 'is-selected' : ''}"
-              data-shipping-tier-id="${escapeHtml(tier.id)}"
+              class="awc-gift-btn ${shipping ? 'awc-shipping-btn' : ''} ${selected ? 'is-selected' : ''} ${locked ? 'is-locked' : ''} ${soldOut ? 'is-soldout' : ''}"
+              ${shipping ? `data-shipping-tier-id="${escapeHtml(tier.id)}"` : `data-gift-variant-id="${tier.gift.variantId}"`}
+              ${disabled ? 'disabled aria-disabled="true"' : ''}
             >
-              ${shippingIconMarkup('awc-gift-shipping-icon')}
-              <span class="awc-gift-text">
-                <span class="awc-gift-title">${escapeHtml(tier.rewardLabel || 'Free shipping')}</span>
-                <span class="awc-gift-variant">${selectedShippingTierId === tier.id ? 'Selected' : 'Free shipping'}</span>
-              </span>
-            </button>
-          `).join('')}
-          ${orderedGifts.map((tier) => `
-            ${(() => {
-              const parts = splitGiftLabel(tier.gift.title);
-              return `
-            <button
-              class="awc-gift-btn ${selectedGift === tier.gift.variantId ? 'is-selected' : ''} ${soldOutGiftVariantIds.has(Number(tier.gift.variantId)) ? 'is-soldout' : ''}"
-              data-gift-variant-id="${tier.gift.variantId}"
-              ${soldOutGiftVariantIds.has(Number(tier.gift.variantId)) || Date.now() < giftRateLimitUntil ? 'disabled aria-disabled="true"' : ''}
-            >
-              ${tier?.gift?.image
+              <span class="awc-gift-state" aria-hidden="true">${selected
+                ? '✓'
+                : locked
+                ? '<svg class="awc-lock-icon" viewBox="0 0 24 24" focusable="false"><rect x="5" y="10" width="14" height="10" rx="2"></rect><path d="M8 10V7a4 4 0 0 1 8 0v3"></path></svg>'
+                : ''}</span>
+              ${shipping
+                ? shippingIconMarkup('awc-gift-shipping-icon')
+                : tier?.gift?.image
                 ? `<img src="${escapeHtml(tier.gift.image)}" alt="${escapeHtml(tier.gift.title)}" />`
                 : `<span class="awc-gift-img-fallback" aria-hidden="true">${escapeHtml(giftFallbackLabel(parts.title || tier.gift.title))}</span>`}
               <span class="awc-gift-text">
-                <span class="awc-gift-title">${escapeHtml(parts.title || tier.gift.title)}</span>
+                <span class="awc-gift-title">${escapeHtml(parts.title || tier.rewardLabel || 'Free shipping')}</span>
                 ${parts.variant ? `<span class="awc-gift-variant">${escapeHtml(parts.variant)}</span>` : ''}
+                <span class="awc-gift-status">${escapeHtml(stateText)}</span>
               </span>
-              ${soldOutGiftVariantIds.has(Number(tier.gift.variantId)) ? '<em class="awc-chip-flag">Sold out</em>' : ''}
             </button>
             `;
-            })()}
-          `).join('')}
+          }).join('')}
           </div>
           <button type="button" class="awc-gift-scroll-btn awc-gift-scroll-right" aria-label="Scroll right">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
@@ -937,10 +1151,11 @@
     latestRenderedCart = currentCart;
 
     const title = document.getElementById('awc-cart-title');
-    if (title) title.textContent = `${settings.cartTitle} ${currentCart.item_count || 0}`;
+    if (title) title.textContent = `${settings.cartTitle} (${currentCart.item_count || 0})`;
 
     const subtotal = Number(currentCart.items_subtotal_price || 0);
     const progress = getProgress(subtotal, settings.tiers);
+    const canRenderRewards = options.rewardsReady ?? rewardsReady;
     const justUnlockedTierId =
       progress.unlocked?.id && progress.unlocked.id !== lastUnlockedTierId
         ? progress.unlocked.id
@@ -948,14 +1163,18 @@
     lastUnlockedTierId = progress.unlocked?.id || null;
 
     const progressTextEl = document.getElementById('awc-progress-text');
-    if (progressTextEl) progressTextEl.textContent = progressText(settings, progress);
+    if (progressTextEl) {
+      progressTextEl.textContent = canRenderRewards
+        ? progressText(settings, progress)
+        : 'Loading reward options…';
+    }
 
     const fill = document.getElementById('awc-progress-fill');
     const track = document.querySelector('.awc-progress-track');
     const pct = tierPercent(subtotal, settings.tiers);
     if (fill) {
       fill.style.width = `${pct}%`;
-      fill.style.background = DEBUG_MODE ? '#00c853' : 'linear-gradient(90deg, #111 0%, #232323 100%)';
+      fill.style.background = DEBUG_MODE ? '#00c853' : '#173f2b';
       if (pct > 0) {
         fill.style.minWidth = '3px';
       } else {
@@ -980,7 +1199,9 @@
 
     const tierRow = document.getElementById('awc-tier-row');
     if (tierRow) {
-      tierRow.innerHTML = buildTierMilestones(settings, subtotal, justUnlockedTierId);
+      tierRow.innerHTML = canRenderRewards
+        ? buildTierMilestones(settings, subtotal, justUnlockedTierId)
+        : '';
     }
 
     const giftLine = currentCart.items.find(isGift);
@@ -998,14 +1219,14 @@
         const secondsLeft = Math.max(1, Math.ceil((giftRateLimitUntil - Date.now()) / 1000));
         lastGiftError = `Too many attempts. Try again in ${secondsLeft}s.`;
       }
-      const shippingStatus = buildFreeShippingStatus(settings, subtotal);
-      const giftButtons = buildGiftButtons(settings, subtotal, selectedGiftVariantId, selectedShippingTierId);
-      const customText = hasEligibleGiftOptions(settings, subtotal) && settings.customText
+      const shippingStatus = canRenderRewards ? buildFreeShippingStatus(settings, subtotal) : '';
+      const giftButtons = canRenderRewards
+        ? buildGiftButtons(settings, subtotal, selectedGiftVariantId, selectedShippingTierId)
+        : '<div class="awc-rewards-loading" role="status">Loading reward options…</div>';
+      const customText = canRenderRewards && hasEligibleGiftOptions(settings, subtotal) && settings.customText
         ? `<div class="awc-custom">${escapeHtml(settings.customText)}</div>`
         : '';
       lines.innerHTML = `
-        ${shippingStatus}
-        ${giftButtons}
         ${currentCart.items.length === 0 ? `
           <div class="awc-empty">
             <p>Your cart is empty.</p>
@@ -1022,7 +1243,23 @@
           const discount = lineDiscount(item);
           const lineNumber = (currentCart.items || []).findIndex((it) => it.key === item.key) + 1;
           const linePrice = isGift(item) ? '' : money(item.final_line_price, settings.currency);
-          const variantLabel = cleanVariantLabel(item.variant_title || '');
+          const isBundle = isBundleLine(item);
+          // A bundle's variant title is an internal build code; its picks are
+          // listed from the line item properties instead.
+          const variantLabel = isBundle ? '' : cleanVariantLabel(item.variant_title || '');
+          const lineProps = visibleLineProperties(item);
+          const propsHtml = lineProps.length ? `
+                <ul class="awc-line-props">
+                  ${lineProps.map(([key, value]) => `<li><span class="awc-line-prop-key">${escapeHtml(key)}:</span> ${escapeHtml(value)}</li>`).join('')}
+                </ul>
+              ` : '';
+          const editUrl = isBundle ? safeLineUrl(item.url) : '';
+          const titleHtml = editUrl
+            ? `<a class="awc-line-title-link" href="${escapeHtml(editUrl)}">${escapeHtml(item.product_title)}</a>`
+            : escapeHtml(item.product_title);
+          const imageHtml = item.image
+            ? `<img src="${escapeHtml(item.image)}" alt="${escapeHtml(item.product_title)}" />`
+            : '<div class="awc-line-image-empty" aria-hidden="true"></div>';
           const giftBadge = isGift(item)
             ? `
               <span class="awc-gift-badge" aria-label="Free gift">
@@ -1037,25 +1274,26 @@
             : '';
           return `
             <div class="awc-line">
-              <img src="${escapeHtml(item.image || '')}" alt="${escapeHtml(item.product_title)}" />
+              ${imageHtml}
               <div class="awc-line-main">
                 <div class="awc-line-title-row">
-                  <div class="awc-line-title">${escapeHtml(item.product_title)}</div>
+                  <div class="awc-line-title">${titleHtml}</div>
                   ${giftBadge}
                 </div>
                 ${variantLabel ? `<div class="awc-line-meta">${escapeHtml(variantLabel)}</div>` : ''}
-                <div class="awc-qty" data-line="${lineNumber}" data-line-key="${escapeHtml(item.key || '')}" data-qty="${item.quantity}">
-                  <button type="button" data-qty-delta="-1" aria-label="Decrease quantity">-</button>
-                  <span>${item.quantity}</span>
-                  <button type="button" data-qty-delta="1" aria-label="Increase quantity">+</button>
-                </div>
+                ${propsHtml}
+                ${isGift(item) ? '' : `
+                  <div class="awc-qty" data-line="${lineNumber}" data-line-key="${escapeHtml(item.key || '')}" data-qty="${item.quantity}">
+                    <button type="button" data-qty-delta="-1" aria-label="Decrease quantity">-</button>
+                    <span>${item.quantity}</span>
+                    <button type="button" data-qty-delta="1" aria-label="Increase quantity">+</button>
+                  </div>
+                `}
                 ${discount > 0 ? `<div class="awc-line-discount">Discount: -${money(discount, settings.currency)}</div>` : ''}
               </div>
               <div class="awc-line-side">
                 <button type="button" class="awc-line-remove" data-remove-line="${lineNumber}" data-line-key="${escapeHtml(item.key || '')}" aria-label="Remove ${escapeHtml(item.product_title)} from cart">
-                  <svg viewBox="0 0 24 24" width="18" height="18" focusable="false" aria-hidden="true">
-                    <path fill="currentColor" d="M9 3h6a1 1 0 0 1 1 1v1h4v2h-1v13a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V7H4V5h4V4a1 1 0 0 1 1-1Zm2 2v0h2v0h-2ZM7 7v13h10V7H7Zm3 3h2v7h-2v-7Zm4 0h2v7h-2v-7Z"/>
-                  </svg>
+                  Remove
                 </button>
                 <div class="awc-line-price">${linePrice}</div>
               </div>
@@ -1067,6 +1305,8 @@
             </button>
           ` : '');
         })()}
+        ${shippingStatus}
+        ${giftButtons}
         ${customText}
       `;
 
@@ -1187,9 +1427,11 @@
 
       lines.querySelectorAll('[data-shipping-tier-id]').forEach((el) => {
         el.addEventListener('click', async () => {
+          if (giftSelectionPending) return;
           const button = el;
           const tierId = button.getAttribute('data-shipping-tier-id') || '';
           if (!tierId) return;
+          giftSelectionPending = true;
           const existingGift = currentCart.items.find(isGift);
           const choice = `${SHIPPING_REWARD_PREFIX}${tierId}`;
           pendingRewardChoice = choice;
@@ -1237,12 +1479,19 @@
               throw error;
             }
           });
+          giftSelectionPending = false;
+          if (shouldRenderMutationResult(mutationId)) {
+            pendingRewardChoice = '';
+            await render(settings, latestRenderedCart || currentCart);
+          }
         });
       });
 
       lines.querySelectorAll('.awc-gift-btn').forEach((el) => {
         el.addEventListener('click', async () => {
           if (el.hasAttribute('data-shipping-tier-id')) return;
+          if (giftSelectionPending) return;
+          giftSelectionPending = true;
           const variantId = Number(el.getAttribute('data-gift-variant-id'));
           const existingGift = currentCart.items.find(isGift);
           const choice = `gift:${variantId}`;
@@ -1283,6 +1532,28 @@
               }
               return;
             }
+            let cartAfterGiftChange = null;
+            let removedExistingGift = false;
+            if (existingGift) {
+              const removeResult = await cartChangeById(existingGift.key, 0);
+              debugLog('gift_remove_result', {
+                ok: removeResult.ok,
+                status: removeResult.status,
+                description: removeResult.data?.description || null,
+                message: removeResult.data?.message || null
+              });
+              if (!removeResult.ok) {
+                lastGiftError = removeResult.data?.description || removeResult.data?.message || 'Unable to change that free gift.';
+                if (shouldRenderMutationResult(mutationId)) pendingRewardChoice = '';
+                await render(settings);
+                return;
+              }
+              removedExistingGift = true;
+              if (isCartPayload(removeResult.data)) {
+                cartAfterGiftChange = removeResult.data;
+              }
+            }
+
             const addResult = await cartAddGift(variantId);
             debugLog('gift_add_result', {
               ok: addResult.ok,
@@ -1307,26 +1578,23 @@
               if (failureText.includes('sold out') || failureText.includes('out of stock') || addResult.status === 422) {
                 soldOutGiftVariantIds.add(variantId);
               }
+              if (removedExistingGift && Number(existingGift?.variant_id) > 0) {
+                const previousVariantId = Number(existingGift.variant_id);
+                const restoreResult = await cartAddGift(previousVariantId);
+                debugLog('gift_restore_result', {
+                  ok: restoreResult.ok,
+                  status: restoreResult.status,
+                  variantId: previousVariantId
+                });
+                await cartUpdateAttributes({
+                  [REWARD_CHOICE_ATTR]: `gift:${previousVariantId}`
+                });
+              }
               if (shouldRenderMutationResult(mutationId)) pendingRewardChoice = '';
               await render(settings);
               return;
             }
             soldOutGiftVariantIds.delete(variantId);
-
-            // Only remove prior gift after new gift is confirmed added.
-            let cartAfterGiftChange = null;
-            if (existingGift) {
-              const removeResult = await cartChangeById(existingGift.key, 0);
-              debugLog('gift_remove_result', {
-                ok: removeResult.ok,
-                status: removeResult.status,
-                description: removeResult.data?.description || null,
-                message: removeResult.data?.message || null
-              });
-              if (removeResult.ok && isCartPayload(removeResult.data)) {
-                cartAfterGiftChange = removeResult.data;
-              }
-            }
             const rewardChoiceResult = await cartUpdateAttributes({
               [REWARD_CHOICE_ATTR]: choice
             });
@@ -1343,6 +1611,11 @@
               await render(settings, postCart);
             }
           });
+          giftSelectionPending = false;
+          if (shouldRenderMutationResult(mutationId)) {
+            pendingRewardChoice = '';
+            await render(settings, latestRenderedCart || currentCart);
+          }
         });
       });
     }
@@ -1350,7 +1623,9 @@
     const subtotalEl = document.getElementById('awc-subtotal');
     const stickyHint = document.getElementById('awc-sticky-hint');
     if (stickyHint) {
-      stickyHint.textContent = progress.next
+      stickyHint.textContent = !canRenderRewards
+        ? 'Loading reward options…'
+        : progress.next
         ? `${money(progress.remaining || 0, settings.currency)} away from ${progress.next.rewardLabel}`
         : 'All free gift tiers unlocked';
     }
@@ -1358,9 +1633,18 @@
       const cartLevelDiscount = cartLevelDiscountCents(currentCart);
 
       subtotalEl.innerHTML = `
-        <div><strong>Subtotal:</strong> ${money(currentCart.total_price, settings.currency)}</div>
+        <div class="awc-subtotal-row"><strong>Subtotal</strong><strong>${money(currentCart.total_price, settings.currency)}</strong></div>
+        <div class="awc-shipping-copy">Shipping calculated at checkout</div>
         ${cartLevelDiscount > 0 ? `<div class="awc-line-discount">Cart discounts: -${money(cartLevelDiscount, settings.currency)}</div>` : ''}
       `;
+    }
+
+    // Keep the order note in sync with the cart, but never overwrite what the
+    // shopper is actively typing.
+    const noteInput = document.getElementById('awc-order-note');
+    if (noteInput instanceof HTMLTextAreaElement && document.activeElement !== noteInput) {
+      const cartNote = typeof currentCart.note === 'string' ? currentCart.note : '';
+      if (noteInput.value !== cartNote) noteInput.value = cartNote;
     }
   }
 
@@ -1378,11 +1662,15 @@
     buildShell();
     const drawer = document.getElementById('awc-slidecart');
     if (drawer) {
-      drawer.style.background = settings.panelBackground || '#f3f3f3';
+      const panelColor = String(settings.panelBackground || '').toLowerCase();
+      drawer.style.background = !panelColor || panelColor === '#f3f3f3' ? '#fbfaf6' : settings.panelBackground;
     }
     const checkout = document.getElementById('awc-checkout');
     if (checkout) {
-      checkout.style.background = settings.buttonFillColor || '#000000';
+      const buttonColor = String(settings.buttonFillColor || '').toLowerCase();
+      checkout.style.background = !buttonColor || buttonColor === '#000' || buttonColor === '#000000'
+        ? '#173f2b'
+        : settings.buttonFillColor;
       checkout.style.color = settings.buttonTextColor || '#ffffff';
     }
     const note = document.getElementById('awc-discount-note');
@@ -1390,15 +1678,43 @@
       note.textContent = settings.discountCtaNote || 'Add discount code at checkout';
     }
 
+    const orderNoteInput = document.getElementById('awc-order-note');
+    if (orderNoteInput instanceof HTMLTextAreaElement) {
+      const saveOrderNote = () => {
+        if (orderNoteSaveTimer) {
+          clearTimeout(orderNoteSaveTimer);
+          orderNoteSaveTimer = null;
+        }
+        const value = orderNoteInput.value;
+        runCartOp(async () => {
+          const result = await cartUpdateNote(value);
+          if (result.ok && isCartPayload(result.data)) {
+            latestRenderedCart = result.data;
+          }
+        });
+      };
+      orderNoteInput.addEventListener('input', () => {
+        if (orderNoteSaveTimer) clearTimeout(orderNoteSaveTimer);
+        orderNoteSaveTimer = setTimeout(saveOrderNote, 600);
+      });
+      orderNoteInput.addEventListener('blur', saveOrderNote);
+    }
+
     let reloadInFlight = null;
     let reloadAgain = false;
     const reload = (cartOverride = null) => {
       if (cartOverride) return render(settings, cartOverride);
+      if (giftSelectionPending) return Promise.resolve();
       if (reloadInFlight) {
         reloadAgain = true;
         return reloadInFlight;
       }
-      reloadInFlight = render(settings)
+      const expectedMutationId = optimisticMutationId;
+      reloadInFlight = (async () => {
+        const cart = await cartGet();
+        if (giftSelectionPending || expectedMutationId !== optimisticMutationId) return;
+        await render(settings, cart);
+      })()
         .finally(() => {
           reloadInFlight = null;
         })
@@ -1431,17 +1747,22 @@
         return;
       }
       if (drawer) {
-        drawer.style.background = settings.panelBackground || '#f3f3f3';
+        const panelColor = String(settings.panelBackground || '').toLowerCase();
+        drawer.style.background = !panelColor || panelColor === '#f3f3f3' ? '#fbfaf6' : settings.panelBackground;
       }
       if (checkout) {
-        checkout.style.background = settings.buttonFillColor || '#000000';
+        const buttonColor = String(settings.buttonFillColor || '').toLowerCase();
+        checkout.style.background = !buttonColor || buttonColor === '#000' || buttonColor === '#000000'
+          ? '#173f2b'
+          : settings.buttonFillColor;
         checkout.style.color = settings.buttonTextColor || '#ffffff';
       }
       if (note) {
         note.textContent = settings.discountCtaNote || 'Add discount code at checkout';
       }
-      await reload();
     }
+    rewardsReady = true;
+    await render(settings, latestRenderedCart || await cartGet());
   }
 
   if (document.readyState === 'loading') {

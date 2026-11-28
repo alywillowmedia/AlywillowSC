@@ -32,7 +32,8 @@
                 "targets": [
                   {
                     "cartLine": {
-                      "id": "gid://shopify/CartLine/0"
+                      "id": "gid://shopify/CartLine/0",
+                      "quantity": 1
                     }
                   }
                 ],

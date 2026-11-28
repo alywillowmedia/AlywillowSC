@@ -2,3 +2,4 @@
 # YYYY-MM-DD HH:MM UTC | migration_file.sql | environment | run_by | notes
 # Example:
 # 2026-03-07 19:30 UTC | 20260307190100_001_create_session_table.sql | prod | jonah | success
+2026-11-21 21:59 UTC | 20261121120000_add_slidecart_schedules.sql | prod | claude-code | success (via pooler session mode, prisma db execute)
